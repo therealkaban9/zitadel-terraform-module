@@ -1,0 +1,171 @@
+version: "3.8"
+
+# Локальный тестовый стенд для разработки и проверки terraform-модуля zitadel.
+# Компоненты: PostgreSQL 16 + Zitadel API + Zitadel Login (Next.js) + Caddy + Vault
+#
+# Запуск: make all
+# Остановка: make down
+#
+# Zitadel v4 использует Login V2 — отдельный Next.js сервис (zitadel-login).
+# Caddy маршрутизирует: /ui/v2/login* → login:3000, /* → zitadel:8080.
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL — основная БД Zitadel
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: zitadel-postgres
+    environment:
+      POSTGRES_DB:       zitadel
+      POSTGRES_USER:     zitadel
+      POSTGRES_PASSWORD: zitadel_local_password
+    ports:
+      - "5433:5432"
+    volumes:
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U zitadel -d zitadel"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # ---------------------------------------------------------------------------
+  # Zitadel API — IAM-сервер (Go binary)
+  # ---------------------------------------------------------------------------
+  zitadel:
+    image: ghcr.io/zitadel/zitadel:latest
+    container_name: zitadel
+    command: start-from-init --masterkey "MasterkeyNeedsToHave32Characters" --tlsMode disabled
+    environment:
+      # PostgreSQL
+      ZITADEL_DATABASE_POSTGRES_HOST:           postgres
+      ZITADEL_DATABASE_POSTGRES_PORT:           "5432"
+      ZITADEL_DATABASE_POSTGRES_DATABASE:       zitadel
+      ZITADEL_DATABASE_POSTGRES_USER_USERNAME:  zitadel
+      ZITADEL_DATABASE_POSTGRES_USER_PASSWORD:  zitadel_local_password
+      ZITADEL_DATABASE_POSTGRES_USER_SSL_MODE:  disable
+      ZITADEL_DATABASE_POSTGRES_ADMIN_USERNAME: zitadel
+      ZITADEL_DATABASE_POSTGRES_ADMIN_PASSWORD: zitadel_local_password
+      ZITADEL_DATABASE_POSTGRES_ADMIN_SSL_MODE: disable
+      # Instance и Org
+      ZITADEL_FIRSTINSTANCE_INSTANCENAME: "Zitadel Terraform Local"
+      ZITADEL_FIRSTINSTANCE_ORG_NAME:     "Zitadel Terraform Local"
+      # Внешний URL — должен совпадать с тем, куда обращается браузер
+      ZITADEL_EXTERNALDOMAIN:  localhost
+      ZITADEL_EXTERNALPORT:    "8081"
+      ZITADEL_EXTERNALSECURE:  "false"
+      # Первоначальный admin — email как username (как в production)
+      ZITADEL_FIRSTINSTANCE_ORG_HUMAN_USERNAME:               admin@localhost
+      ZITADEL_FIRSTINSTANCE_ORG_HUMAN_FIRSTNAME:              Admin
+      ZITADEL_FIRSTINSTANCE_ORG_HUMAN_LASTNAME:               Local
+      ZITADEL_FIRSTINSTANCE_ORG_HUMAN_EMAIL_ADDRESS:          admin@localhost
+      ZITADEL_FIRSTINSTANCE_ORG_HUMAN_EMAIL_VERIFIED:         "true"
+      ZITADEL_FIRSTINSTANCE_ORG_HUMAN_PASSWORD:               "Password1!"
+      ZITADEL_FIRSTINSTANCE_ORG_HUMAN_PASSWORDCHANGEREQUIRED: "false"
+      # Machine user для Terraform SA (org-level, автоматически получает IAM_OWNER при start-from-init)
+      ZITADEL_FIRSTINSTANCE_ORG_MACHINE_MACHINE_USERNAME: terraform-sa
+      ZITADEL_FIRSTINSTANCE_ORG_MACHINE_MACHINE_NAME:     "Terraform Service Account"
+      ZITADEL_FIRSTINSTANCE_ORG_MACHINE_MACHINEKEYPATH:   /etc/zitadel/terraform-sa.json
+      # Login V2: PAT для login-client (читается сервисом zitadel-login)
+      ZITADEL_FIRSTINSTANCE_LOGINCLIENTPATPATH:                 /etc/zitadel/login-client.pat
+      ZITADEL_FIRSTINSTANCE_ORG_LOGINCLIENT_MACHINE_USERNAME:   login-client
+      ZITADEL_FIRSTINSTANCE_ORG_LOGINCLIENT_MACHINE_NAME:       "Login Client"
+      ZITADEL_FIRSTINSTANCE_ORG_LOGINCLIENT_PAT_EXPIRATIONDATE: "2030-01-01T00:00:00Z"
+      # Login V2 URLs — маршруты через Caddy на localhost:8081
+      ZITADEL_DEFAULTINSTANCE_FEATURES_LOGINV2_REQUIRED: "true"
+      ZITADEL_DEFAULTINSTANCE_FEATURES_LOGINV2_BASEURI:  "http://localhost:8081/ui/v2/login"
+      ZITADEL_OIDC_DEFAULTLOGINURLV2:                    "http://localhost:8081/ui/v2/login/login?authRequest="
+      ZITADEL_OIDC_DEFAULTLOGOUTURLV2:                   "http://localhost:8081/ui/v2/login/logout?post_logout_redirect="
+    volumes:
+      - ./zitadel-keys:/etc/zitadel
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # ---------------------------------------------------------------------------
+  # Zitadel Login V2 — Next.js сервис для страниц входа
+  # network_mode: service:zitadel — разделяет сетевой namespace с API.
+  # Caddy маршрутизирует /ui/v2/login* → zitadel:3000 (этот контейнер).
+  # ---------------------------------------------------------------------------
+  login:
+    image: ghcr.io/zitadel/zitadel-login:latest
+    container_name: zitadel-login
+    environment:
+      ZITADEL_API_URL:                 "http://localhost:8080"
+      NEXT_PUBLIC_BASE_PATH:           "/ui/v2/login"
+      ZITADEL_SERVICE_USER_TOKEN_FILE: /etc/zitadel/login-client.pat
+      # Host header обязателен: Zitadel идентифицирует инстанс по Host
+      CUSTOM_REQUEST_HEADERS:          "Host:localhost"
+    network_mode: "service:zitadel"
+    volumes:
+      - ./zitadel-keys:/etc/zitadel
+    depends_on:
+      zitadel:
+        condition: service_started
+
+  # ---------------------------------------------------------------------------
+  # Caddy — reverse proxy
+  # Маршрутизация: /ui/v2/login* → login (port 3000), /* → zitadel (port 8080)
+  # ---------------------------------------------------------------------------
+  caddy:
+    image: caddy:alpine
+    container_name: zitadel-caddy
+    ports:
+      - "8081:80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      zitadel:
+        condition: service_started
+
+  # ---------------------------------------------------------------------------
+  # Vault — хранилище secrets (dev-режим: данные не персистируются, без TLS)
+  # ---------------------------------------------------------------------------
+  vault:
+    image: hashicorp/vault:latest
+    container_name: zitadel-vault
+    entrypoint:
+      - vault
+      - server
+      - -dev
+      - -dev-root-token-id=local-dev-root-token
+      - -dev-listen-address=0.0.0.0:8200
+    environment:
+      VAULT_ADDR: "http://localhost:8200"
+    ports:
+      - "8200:8200"
+    healthcheck:
+      test: ["CMD-SHELL", "vault status -address=http://localhost:8200 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  # ---------------------------------------------------------------------------
+  # vault-init — однократная инициализация KV v2 engine + userpass auth
+  # ---------------------------------------------------------------------------
+  vault-init:
+    image: hashicorp/vault:latest
+    container_name: zitadel-vault-init
+    restart: "no"
+    environment:
+      VAULT_ADDR:  "http://vault:8200"
+      VAULT_TOKEN: "local-dev-root-token"
+    command: >
+      sh -c "
+        sleep 3 ;
+        vault secrets enable -path=local kv-v2 2>/dev/null || true ;
+        vault auth enable userpass 2>/dev/null || true ;
+        echo 'path \"*\" { capabilities = [\"create\",\"read\",\"update\",\"delete\",\"list\",\"sudo\"] }' | vault policy write local-admin - ;
+        vault write auth/userpass/users/admin password=admin policies=local-admin
+      "
+    depends_on:
+      vault:
+        condition: service_healthy
+
+volumes:
+  postgres_data:

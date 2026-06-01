@@ -1,0 +1,24 @@
+{
+    # h2c: принимать HTTP/2 cleartext от terraform provider (gRPC без TLS)
+    servers {
+        protocols h1 h2c
+    }
+}
+
+:80 {
+    # Login V2 (Next.js) — только HTTP/1 трафик браузера
+    reverse_proxy /ui/v2/login* zitadel:3000
+
+    # gRPC от Terraform provider: HTTP/2 cleartext → Zitadel
+    @grpc {
+        header Content-Type application/grpc*
+    }
+    reverse_proxy @grpc zitadel:8080 {
+        transport http {
+            versions h2c
+        }
+    }
+
+    # Остальной HTTP трафик (REST, OIDC, UI console)
+    reverse_proxy * zitadel:8080
+}

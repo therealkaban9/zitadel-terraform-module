@@ -1,0 +1,151 @@
+# ---------------------------------------------------------------------------
+# Machine Users + User Grants + Vault Secrets
+# ---------------------------------------------------------------------------
+
+# Local computations for convenience when working with nested structures
+locals {
+  # Flat list of authorizations: { "<user_name>/<project_name>" => { user_name, project_name, roles } }
+  # One user_grant = one user+project pair (all roles passed as a list)
+  user_grants = {
+    for entry in flatten([
+      for user_name, user in var.machine_users : [
+        for auth in user.authorizations : {
+          key               = "${user_name}/${auth.project_name != "" ? auth.project_name : auth.project_grant_key}"
+          user_name         = user_name
+          project_name      = auth.project_name
+          project_grant_key = auth.project_grant_key
+          roles             = auth.roles
+        }
+      ]
+    ]) : entry.key => entry
+  }
+
+  # Machine users with Vault enabled (for client secret)
+  vault_users = {
+    for name, user in var.machine_users : name => user
+    if user.vault.enabled
+  }
+
+  # Machine users with a PAT
+  pat_users = {
+    for name, user in var.machine_users : name => user
+    if user.pat != null
+  }
+
+  # Machine users with a PAT and Vault enabled (for storing the token)
+  vault_pat_users = {
+    for name, user in var.machine_users : name => user
+    if user.pat != null && user.pat.vault.enabled
+  }
+}
+
+# ---------------------------------------------------------------------------
+# Machine Users
+# ---------------------------------------------------------------------------
+
+resource "zitadel_machine_user" "this" {
+  for_each = var.machine_users
+
+  org_id = local.org_id
+
+  # username in Zitadel — used for login and identification
+  user_name = each.key
+
+  # Human-readable name (displayed in the Zitadel UI)
+  name        = each.key
+  description = each.value.description
+
+  # ACCESS_TOKEN_TYPE_BEARER — standard opaque token
+  # ACCESS_TOKEN_TYPE_JWT — self-signed JWT (requires key configuration)
+  access_token_type = each.value.access_token_type
+
+  # Generate client_id + client_secret for machine-to-machine authentication.
+  # After creation the client_secret is available only once — it is stored in Vault.
+  with_secret = each.value.with_secret
+}
+
+# ---------------------------------------------------------------------------
+# User Grants (authorizations: user → roles in a project)
+# ---------------------------------------------------------------------------
+
+resource "zitadel_user_grant" "this" {
+  for_each = local.user_grants
+
+  org_id = local.org_id
+
+  user_id = zitadel_machine_user.this[each.value.user_name].id
+
+  # Owned project: reference via zitadel_project.this
+  project_id = each.value.project_name != "" ? zitadel_project.this[each.value.project_name].id : null
+
+  # Granted project: reference via zitadel_project_grant.this (cross-org)
+  project_grant_id = each.value.project_grant_key != "" ? zitadel_project_grant.this[each.value.project_grant_key].id : null
+
+  role_keys = each.value.roles
+
+  depends_on = [zitadel_project_role.this, zitadel_project_grant.this]
+
+  lifecycle {
+    precondition {
+      condition     = each.value.project_name == "" || contains(keys(var.projects), each.value.project_name)
+      error_message = "authorization.project_name '${each.value.project_name}' not found in var.projects. Available projects: [${join(", ", keys(var.projects))}]."
+    }
+
+    precondition {
+      condition = each.value.project_name == "" || alltrue([
+        for role in each.value.roles :
+        contains(try([for r in var.projects[each.value.project_name].roles : r.key], []), role)
+      ])
+      error_message = "Some authorization roles for project '${each.value.project_name}' are not defined in var.projects. Available roles: [${join(", ", try([for r in var.projects[each.value.project_name].roles : r.key], []))}]."
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------
+# Vault Secrets (storing client_id/client_secret after generation)
+# ---------------------------------------------------------------------------
+
+resource "vault_generic_secret" "machine_user_secret" {
+  for_each = local.vault_users
+
+  # Path is built from the override or the base path + user name
+  path = each.value.vault.path_override != "" ? each.value.vault.path_override : (
+    "${var.vault_base_path}/${each.key}/client-secret"
+  )
+
+  # Store both values in a single record for atomic reading in the application
+  data_json = jsonencode({
+    client-id     = zitadel_machine_user.this[each.key].client_id
+    client-secret = zitadel_machine_user.this[each.key].client_secret
+  })
+}
+
+# ---------------------------------------------------------------------------
+# Personal Access Tokens (static tokens for API access)
+# ---------------------------------------------------------------------------
+
+# PAT is generated by Zitadel and returned only once — at creation time.
+# Used for services that do not support the OAuth client credentials flow.
+resource "zitadel_personal_access_token" "this" {
+  for_each = local.pat_users
+
+  org_id  = local.org_id
+  user_id = zitadel_machine_user.this[each.key].id
+
+  # Zitadel stores "9999-12-31T23:59:59Z" as the "no expiration" value.
+  # We pass this explicitly so that the state matches reality and there is no ForceNew drift.
+  expiration_date = (each.value.pat.expiration_date != null && each.value.pat.expiration_date != "") ? each.value.pat.expiration_date : "9999-12-31T23:59:59Z"
+}
+
+# Store the PAT in Vault for applications that need it
+resource "vault_generic_secret" "machine_user_pat" {
+  for_each = local.vault_pat_users
+
+  path = each.value.pat.vault.path_override != "" ? each.value.pat.vault.path_override : (
+    "${var.vault_base_path}/${each.key}/pat"
+  )
+
+  data_json = jsonencode({
+    token = zitadel_personal_access_token.this[each.key].token
+  })
+}

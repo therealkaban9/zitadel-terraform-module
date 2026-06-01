@@ -1,0 +1,7 @@
+zitadel-keys/
+terraform-sa.json
+.terraform/
+.terraform.lock.hcl
+.terragrunt-cache
+*.tfstate
+*.tfstate.backup

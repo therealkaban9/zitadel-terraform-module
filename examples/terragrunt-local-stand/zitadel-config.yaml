@@ -1,0 +1,32 @@
+# Конфигурация Zitadel для локального стенда.
+# Передаётся через ZITADEL_CONFIG_PATHS или монтируется в контейнер.
+# Большинство параметров уже задаётся через ENV в docker-compose.yml —
+# этот файл переопределяет специфичные настройки для local-режима.
+
+Log:
+  Level: info
+  Formatter:
+    Format: text   # text удобнее для локального дебага (в prod — json)
+
+# Отключаем TLS для локального стенда (HTTPS не нужен)
+TLS:
+  Enabled: false
+
+# Метрики и трейсинг отключены для упрощения стенда
+Metrics:
+  Type: none
+
+Tracing:
+  Type: none
+
+# Настройки OIDC Discovery endpoint
+OIDC:
+  # Для local-стенда разрешаем HTTP в redirect_uri (в prod запрещено)
+  DefaultAccessTokenLifetime:  1h
+  DefaultIdTokenLifetime:      1h
+  DefaultRefreshTokenExpiration: 720h
+
+# Ограничения на запросы (уменьшены для local-стенда)
+Quotas:
+  Access:
+    Enabled: false
